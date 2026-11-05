@@ -6,7 +6,6 @@ Mirrors :class:`clipia.Clipia` with ``async``/``await`` methods.
 from __future__ import annotations
 
 import asyncio
-import time
 from typing import Any, Awaitable, Callable, Dict, Optional, Union
 from urllib.parse import quote
 
@@ -15,15 +14,15 @@ import httpx
 from ._client import (
     DEFAULT_MAX_RETRIES,
     DEFAULT_RETRY_DELAY,
-    MAX_POLL_RETRIES,
-    _is_retryable_poll_error,
+    _attach_idempotency_key,
     _parse_retry_after,
-    _poll_backoff,
+    _PollRetries,
     _submit_payload,
+    _SubmitRetries,
     _validate_base_url,
     _validate_retry_config,
 )
-from ._errors import ClipiaApiError, ClipiaTimeoutError
+from ._errors import ClipiaApiError
 from ._types import (
     Account,
     EstimateResponse,
@@ -167,17 +166,18 @@ class AsyncClipia:
         ``Idempotency-Key`` (see :meth:`clipia.Clipia.submit`)."""
         body, headers = _submit_payload(input, webhook_url, idempotency_key)
         path = f"/v1/models/{quote(model, safe='')}"
-        attempt = 0
+        retries = _SubmitRetries(self.max_retries, self.retry_delay)
         while True:
             try:
                 response = await self._http.post(path, json=body, headers=headers)
                 _raise_for_status(response)
                 return SubmitResponse.from_dict(_parse_json(response))
             except Exception as exc:  # noqa: BLE001 - re-raised unless transient
-                if not _is_retryable_poll_error(exc) or attempt >= self.max_retries:
+                _attach_idempotency_key(exc, headers["Idempotency-Key"])
+                delay = retries.next_delay(exc)
+                if delay is None:
                     raise
-                await asyncio.sleep(_poll_backoff(exc, attempt, self.retry_delay))
-                attempt += 1
+                await asyncio.sleep(delay)
 
     async def status(self, request_id: str) -> StatusResponse:
         response = await self._http.get(
@@ -204,44 +204,43 @@ class AsyncClipia:
         poll_interval: float = DEFAULT_POLL_INTERVAL,
         timeout: float = DEFAULT_SUBSCRIBE_TIMEOUT,
     ) -> ResultResponse:
-        """Submit then poll until a terminal status. ``on_queue_update`` may be
-        a sync callback or an async coroutine function."""
+        """Submit then poll until a terminal status (see
+        :meth:`clipia.Clipia.subscribe`). ``on_queue_update`` may be a sync
+        callback or an async coroutine function."""
         job = await self.submit(
             model,
             input,
             webhook_url=webhook_url,
             idempotency_key=idempotency_key,
         )
-        deadline = time.monotonic() + timeout
-        # Consecutive transient failures while polling. A single 5xx/429/network
-        # blip on an in-flight request must not lose the request_id.
-        transient_failures = 0
+        retries = _PollRetries(job.request_id, timeout, poll_interval)
         while True:
-            try:
-                status = await self.status(job.request_id)
-                transient_failures = 0
-            except Exception as exc:  # noqa: BLE001 - re-raised unless transient
-                if (
-                    not _is_retryable_poll_error(exc)
-                    or transient_failures >= MAX_POLL_RETRIES
-                ):
-                    raise
-                transient_failures += 1
-                if time.monotonic() >= deadline:
-                    raise ClipiaTimeoutError(job.request_id, timeout) from exc
-                await asyncio.sleep(
-                    _poll_backoff(exc, transient_failures, poll_interval)
-                )
-                continue
+            status = await self._poll_step(lambda: self.status(job.request_id), retries)
             if on_queue_update is not None:
                 maybe = on_queue_update(status)
                 if asyncio.iscoroutine(maybe):
                     await maybe
             if status.is_terminal:
-                return await self.result(job.request_id)
-            if time.monotonic() >= deadline:
-                raise ClipiaTimeoutError(job.request_id, timeout)
-            await asyncio.sleep(poll_interval)
+                return await self._poll_step(lambda: self.result(job.request_id), retries)
+            retries.raise_if_past_deadline()
+            await asyncio.sleep(retries.bounded(poll_interval))
+
+    async def _poll_step(
+        self, call: Callable[[], Awaitable[Any]], retries: _PollRetries
+    ) -> Any:
+        """One read of ``subscribe`` under the shared transient-retry policy."""
+        while True:
+            try:
+                value = await call()
+                retries.succeeded()
+                return value
+            except Exception as exc:  # noqa: BLE001 - re-raised unless transient
+                delay = retries.next_delay(exc)
+                if delay is None:
+                    raise
+                retries.raise_if_past_deadline(exc)
+                await asyncio.sleep(delay)
+                retries.raise_if_past_deadline(exc)
 
 
 __all__ = ["AsyncClipia"]

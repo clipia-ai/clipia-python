@@ -4,7 +4,7 @@ build-backend = "hatchling.build"
 
 [project]
 name = "clipia"
-version = "1.5.0"
+version = "1.6.0"
 description = "Official Python SDK for the Clipia public API (text model catalog plus image & video generation queue)."
 readme = "README.md"
 requires-python = ">=3.9"
@@ -51,7 +51,7 @@ dev = [
 
 [project.urls]
 Homepage = "https://clipia.ai"
-Documentation = "https://api.clipia.ai"
+Documentation = "https://clipia.ai/en/docs"
 Source = "https://github.com/clipia-ai/clipia-python"
 Issues = "https://github.com/clipia-ai/clipia-python/issues"
 

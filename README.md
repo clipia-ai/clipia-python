@@ -171,9 +171,24 @@ Every `submit()` / `subscribe()` call fixes **one** UUID v4 `Idempotency-Key`
 and reuses it for the call's own retries. A transient failure (network error,
 `429`, `500`/`502`/`503`/`504`) is retried up to `max_retries` times (default
 `2`, `0` disables) with capped exponential backoff seeded by `retry_delay`
-(default `0.5` s); a server-sent `Retry-After` always wins. The API keeps a key
-for 24 h, so a retried call resolves to the _same_ `request_id` and is never
-charged twice.
+(default `0.5` s) and jitter — the wait is a uniform random value between half
+and all of `min(retry_delay * 2 ** attempt, 30 s)`; a server-sent `Retry-After`
+always wins. The API keeps a key for 24 h, so a retried call resolves to the
+_same_ `request_id` and is never charged twice.
+
+The client's `timeout` (default `60` s) is passed to `httpx`, which applies it to
+each phase of a request separately: connect, each read, each write, waiting for a
+connection. A timed-out phase counts as a transient failure and is retried the
+same way. If an earlier attempt of the call is still being processed, the server
+answers `409 request_in_progress`; the SDK waits that out for up to 60 s with the
+same key, outside the `max_retries` budget.
+
+Every error from submitting carries the key in `e.idempotency_key`. The job may
+already be running and charged, so repeat the call with this key: a call without
+it generates a new key and creates a second job. Errors `subscribe()` raises after
+a successful submit carry `e.request_id`: the job keeps running, read it later
+with `status()` and `result()`. No pause in `subscribe()` outlasts its `timeout`,
+though a request in flight can overrun it by the client's HTTP timeout.
 
 Pass your own key to make _your_ retries — a second `submit()` for the same
 order after a crash — resolve to the same request:
@@ -227,16 +242,19 @@ except ClipiaApiError as e:
 | 400    | `invalid_request`, `model_input_invalid`, `webhook_url_invalid` | Fix the request body                                               |
 | 401    | `invalid_api_key`                                               | Missing or revoked key                                             |
 | 402    | `insufficient_credits`                                          | Top up credits                                                     |
-| 402    | `subscription_required`                                         | The model needs an active plan — topping up does not help          |
+| 402    | `subscription_required`                                         | An active subscription is required — topping up does not help |
+| 402    | `insufficient_quota`                                            | The request doesn't fit the key's budget |
 | 403    | `insufficient_scope`                                            | The key lacks the required scope                                   |
 | 404    | `not_found`, `model_not_found`                                  | Unknown request id or model slug                                   |
 | 409    | `idempotency_key_reuse`                                         | Same `Idempotency-Key`, different body                             |
+| 409    | `request_in_progress`                                           | The first attempt is still running; `submit()` waits it out for up to 60 s |
 | 429    | `rate_limit_exceeded`                                           | Per-key / per-account request rate; `e.retry_after` holds the wait |
 | 429    | `concurrency_limit_exceeded`                                    | Too many generations in flight; wait for one to finish             |
 | 5xx    | `internal_error`, `service_unavailable`                         | Retried automatically by `submit()`/`subscribe()`                  |
 
 `e.type` groups the codes (`invalid_request_error`, `authentication_error`,
-`permission_error`, `billing_error`, `rate_limit_error`, `api_error`) and
+`permission_error`, `billing_error`, `idempotency_error`, `rate_limit_error`,
+`api_error`) and
 `e.retry_after` carries the parsed `Retry-After` header in seconds.
 
 `subscribe()` raises `ClipiaTimeoutError` (a subclass of `ClipiaApiError`,

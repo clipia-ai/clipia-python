@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import asyncio
+
 import httpx
 import pytest
 import respx
@@ -251,3 +253,113 @@ async def test_async_submit_gives_up_and_skips_non_transient() -> None:
 def test_async_invalid_retry_config_raises() -> None:
     with pytest.raises(ValueError):
         AsyncClipia(api_key="k", base_url=BASE_URL, max_retries=-1)
+
+
+# --- 409 request_in_progress and the subscribe retry policy -------------------
+
+
+def _in_progress() -> httpx.Response:
+    return httpx.Response(
+        409,
+        json={"error": {"type": "idempotency_error", "code": "request_in_progress", "message": "x"}},
+    )
+
+
+def _queued() -> httpx.Response:
+    return httpx.Response(200, json={"request_id": RID, "status": "IN_QUEUE"})
+
+
+def _completed() -> httpx.Response:
+    return httpx.Response(200, json={"request_id": RID, "status": "COMPLETED"})
+
+
+@respx.mock
+@pytest.mark.asyncio
+async def test_async_submit_waits_out_request_in_progress() -> None:
+    route = respx.post(f"{BASE_URL}/v1/models/nano-banana-2").mock(
+        side_effect=[
+            httpx.ReadTimeout("slow"),
+            _in_progress(),
+            _in_progress(),
+            httpx.Response(200, json={"request_id": RID, "status": "IN_QUEUE"}),
+        ]
+    )
+    async with AsyncClipia(api_key="k", base_url=BASE_URL, retry_delay=0.0, max_retries=1) as client:
+        job = await client.submit("nano-banana-2", input={"prompt": "x"})
+    assert job.request_id == RID
+    assert len({c.request.headers["idempotency-key"] for c in route.calls}) == 1
+
+
+@respx.mock
+@pytest.mark.asyncio
+async def test_async_submit_gives_up_on_in_progress_and_exposes_the_key() -> None:
+    route = respx.post(f"{BASE_URL}/v1/models/nano-banana-2").mock(return_value=_in_progress())
+    async with AsyncClipia(api_key="k", base_url=BASE_URL, retry_delay=0.0) as client:
+        with pytest.raises(ClipiaApiError) as exc:
+            await client.submit("nano-banana-2", input={"prompt": "x"})
+    assert exc.value.idempotency_key == route.calls[0].request.headers["idempotency-key"]
+    assert route.call_count == 21
+
+
+@respx.mock
+@pytest.mark.asyncio
+async def test_async_subscribe_retries_the_final_result_read() -> None:
+    respx.post(f"{BASE_URL}/v1/models/nano-banana-2").mock(return_value=_queued())
+    respx.get(f"{BASE_URL}/v1/requests/{RID}/status").mock(return_value=_completed())
+    respx.get(f"{BASE_URL}/v1/requests/{RID}").mock(
+        side_effect=[
+            httpx.Response(503, json={"error": {"code": "service_unavailable", "message": "x"}}),
+            _completed(),
+        ]
+    )
+    async with make_client() as client:
+        out = await client.subscribe("nano-banana-2", input={"prompt": "x"}, poll_interval=0.0)
+    assert out.status == "COMPLETED"
+
+
+@respx.mock
+@pytest.mark.asyncio
+async def test_async_subscribe_errors_carry_the_request_id() -> None:
+    respx.post(f"{BASE_URL}/v1/models/nano-banana-2").mock(return_value=_queued())
+    respx.get(f"{BASE_URL}/v1/requests/{RID}/status").mock(
+        return_value=httpx.Response(402, json={"error": {"code": "insufficient_quota", "message": "x"}})
+    )
+    async with make_client() as client:
+        with pytest.raises(ClipiaApiError) as exc:
+            await client.subscribe("nano-banana-2", input={"prompt": "x"}, poll_interval=0.0)
+    assert exc.value.request_id == RID
+
+
+@respx.mock
+@pytest.mark.asyncio
+async def test_async_subscribe_429_with_retry_after_does_not_use_up_the_retries() -> None:
+    paced = httpx.Response(
+        429, json={"error": {"code": "rate_limit_exceeded"}}, headers={"Retry-After": "0"}
+    )
+    respx.post(f"{BASE_URL}/v1/models/nano-banana-2").mock(return_value=_queued())
+    status_route = respx.get(f"{BASE_URL}/v1/requests/{RID}/status").mock(
+        side_effect=[paced] * 8 + [_completed()]
+    )
+    respx.get(f"{BASE_URL}/v1/requests/{RID}").mock(return_value=_completed())
+    async with make_client() as client:
+        out = await client.subscribe("nano-banana-2", input={"prompt": "x"}, poll_interval=0.0, timeout=30.0)
+    assert out.status == "COMPLETED"
+    assert status_route.call_count == 9
+
+
+@respx.mock
+@pytest.mark.asyncio
+async def test_async_subscribe_deadline_bounds_a_pause_the_server_asked_for() -> None:
+    respx.post(f"{BASE_URL}/v1/models/nano-banana-2").mock(return_value=_queued())
+    respx.get(f"{BASE_URL}/v1/requests/{RID}/status").mock(
+        return_value=httpx.Response(
+            429, json={"error": {"code": "rate_limit_exceeded"}}, headers={"Retry-After": "30"}
+        )
+    )
+    async with make_client() as client:
+        with pytest.raises(ClipiaTimeoutError) as exc:
+            await asyncio.wait_for(
+                client.subscribe("nano-banana-2", input={"prompt": "x"}, poll_interval=0.0, timeout=0.05),
+                timeout=5.0,
+            )
+    assert exc.value.request_id == RID

@@ -71,6 +71,8 @@ class SubmitResponse:
 
     request_id: str
     status: str
+    #: Deprecated — the API always returns ``0``: the queue position is not
+    #: computed. Kept for compatibility; rely on ``status`` instead.
     queue_position: Optional[int] = None
     status_url: Optional[str] = None
     response_url: Optional[str] = None
@@ -99,6 +101,8 @@ class StatusResponse:
 
     request_id: str
     status: str
+    #: Deprecated — the API always returns ``0`` (or ``null``): the queue
+    #: position is not computed. Rely on ``status`` and ``progress`` instead.
     queue_position: Optional[int] = None
     progress: Optional[int] = None
     logs: List[Any] = field(default_factory=list)

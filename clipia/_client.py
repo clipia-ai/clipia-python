@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import random
 import re
 import time
 import uuid
@@ -37,6 +38,13 @@ MAX_POLL_BACKOFF = 30.0
 # call, so a retry can never enqueue or charge twice.
 DEFAULT_MAX_RETRIES = 2
 DEFAULT_RETRY_DELAY = 0.5
+# How long ``submit`` keeps repeating ``409 request_in_progress``. The server
+# answers a POST within 60 s (longer requests are cut at the edge), so after this
+# window the first attempt has either finished or died. The attempt limit is for
+# a base delay of zero.
+IN_PROGRESS_RETRY_WINDOW = 60.0
+MAX_IN_PROGRESS_BACKOFF = 5.0
+MAX_IN_PROGRESS_RETRIES = 20
 
 OnQueueUpdate = Callable[[StatusResponse], None]
 
@@ -117,12 +125,123 @@ def _is_retryable_poll_error(exc: Exception) -> bool:
     return isinstance(exc, httpx.TransportError)
 
 
-def _poll_backoff(exc: Exception, attempt: int, poll_interval: float) -> float:
+def _is_request_in_progress(exc: Exception) -> bool:
+    """The answer to a repeated key while the first attempt is still processed."""
+    return (
+        isinstance(exc, ClipiaApiError)
+        and exc.status == 409
+        and exc.code == "request_in_progress"
+    )
+
+
+def _poll_backoff(
+    exc: Exception,
+    attempt: int,
+    poll_interval: float,
+    cap: float = MAX_POLL_BACKOFF,
+) -> float:
     """Delay before the next retry: server-provided ``Retry-After`` if present,
-    otherwise capped exponential backoff seeded by ``poll_interval``."""
+    otherwise capped exponential backoff seeded by ``poll_interval`` with jitter
+    and a floor — a uniform random value between half and all of
+    ``min(poll_interval * 2 ** attempt, cap)``. The random half keeps clients
+    that failed at the same moment from retrying at the same moment again; the
+    floor keeps a small retry budget from being spent within the first instants
+    of an outage."""
     if isinstance(exc, ClipiaApiError) and exc.retry_after is not None:
         return exc.retry_after
-    return min(poll_interval * (2 ** attempt), MAX_POLL_BACKOFF)
+    ceiling = min(poll_interval * (2 ** attempt), cap)
+    if ceiling <= 0:
+        return 0.0
+    return ceiling / 2 + random.random() * (ceiling / 2)
+
+
+def _attach_idempotency_key(exc: Exception, key: str) -> None:
+    """The caller's only way to reach a job after a failed ``submit`` is its key:
+    keep it on the exception, an ``httpx`` one included."""
+    exc.idempotency_key = key  # type: ignore[attr-defined]
+
+
+class _SubmitRetries:
+    """Retry decisions of ONE ``submit`` call, shared by both clients."""
+
+    def __init__(self, max_retries: int, retry_delay: float) -> None:
+        self._max_retries = max_retries
+        self._retry_delay = retry_delay
+        self._attempt = 0
+        self._in_progress_attempt = 0
+        self._in_progress_since: Optional[float] = None
+
+    def next_delay(self, exc: Exception) -> Optional[float]:
+        """Seconds to wait before the next attempt; ``None`` means give up."""
+        if _is_request_in_progress(exc):
+            # An earlier attempt of this call (one that timed out, say) is still
+            # being processed. It is not a failure and has its own wait: giving
+            # up here would leave a running, charged job without a ``request_id``.
+            now = time.monotonic()
+            if self._in_progress_since is None:
+                self._in_progress_since = now
+            if (
+                self._max_retries == 0
+                or self._in_progress_attempt >= MAX_IN_PROGRESS_RETRIES
+                or now - self._in_progress_since >= IN_PROGRESS_RETRY_WINDOW
+            ):
+                return None
+            delay = _poll_backoff(
+                exc, self._in_progress_attempt, self._retry_delay, MAX_IN_PROGRESS_BACKOFF
+            )
+            self._in_progress_attempt += 1
+            return delay
+        if not _is_retryable_poll_error(exc) or self._attempt >= self._max_retries:
+            return None
+        delay = _poll_backoff(exc, self._attempt, self._retry_delay)
+        self._attempt += 1
+        return delay
+
+
+class _PollRetries:
+    """Retry decisions and the deadline of ONE ``subscribe`` call, shared by both
+    clients. A single 5xx/429/network blip on an in-flight request must not lose
+    the ``request_id``, and neither may one on the final read of a finished,
+    charged result."""
+
+    def __init__(self, request_id: str, timeout: float, poll_interval: float) -> None:
+        self.request_id = request_id
+        self._timeout = timeout
+        self._poll_interval = poll_interval
+        self._deadline = time.monotonic() + timeout
+        self._failures = 0
+
+    def succeeded(self) -> None:
+        self._failures = 0
+
+    def next_delay(self, exc: Exception) -> Optional[float]:
+        """Seconds to wait before the next attempt; ``None`` means give up. The
+        exception gets the ``request_id`` either way."""
+        if isinstance(exc, ClipiaApiError):
+            exc.request_id = self.request_id
+        if not _is_retryable_poll_error(exc):
+            return None
+        # A 429 with ``Retry-After`` is the server pacing us, not a failure: it
+        # must not use up the retries meant for an outage. The deadline still
+        # bounds how long this can go on.
+        paced = (
+            isinstance(exc, ClipiaApiError)
+            and exc.status == 429
+            and exc.retry_after is not None
+        )
+        if not paced:
+            if self._failures >= MAX_POLL_RETRIES:
+                return None
+            self._failures += 1
+        return self.bounded(_poll_backoff(exc, self._failures, self._poll_interval))
+
+    def bounded(self, delay: float) -> float:
+        """No pause outlasts the deadline, not even one the server asked for."""
+        return min(delay, max(0.0, self._deadline - time.monotonic()))
+
+    def raise_if_past_deadline(self, cause: Optional[Exception] = None) -> None:
+        if time.monotonic() >= self._deadline:
+            raise ClipiaTimeoutError(self.request_id, self._timeout) from cause
 
 
 def _validate_retry_config(max_retries: int, retry_delay: float) -> None:
@@ -201,10 +320,12 @@ class Clipia:
         max_retries: int = DEFAULT_MAX_RETRIES,
         retry_delay: float = DEFAULT_RETRY_DELAY,
     ) -> None:
-        """``max_retries`` — transient ``submit`` retries (network error, 429,
-        500/502/503/504) with the same ``Idempotency-Key``; ``0`` disables them.
-        ``retry_delay`` — base of the capped exponential backoff (seconds) used
-        when the server sent no ``Retry-After``."""
+        """``max_retries`` — transient ``submit`` retries (network error, timeout,
+        429, 500/502/503/504) with the same ``Idempotency-Key``.
+        ``409 request_in_progress`` has its own wait of up to 60 s and does not
+        use this budget; ``0`` disables every retry of ``submit``.
+        ``retry_delay`` — base (seconds) of the capped exponential backoff with
+        jitter used when the server sent no ``Retry-After``."""
         if not api_key:
             raise ValueError("api_key is required")
         _validate_retry_config(max_retries, retry_delay)
@@ -261,21 +382,24 @@ class Clipia:
 
         Transient failures are retried up to ``max_retries`` times with the
         same ``Idempotency-Key`` (auto-generated once per call unless given),
-        so a retry can never enqueue or charge twice.
+        so a retry can never enqueue or charge twice. ``409 request_in_progress``
+        — the first attempt is still being processed — is waited out for up to
+        60 s. The exception of a failed call carries ``idempotency_key``.
         """
         body, headers = _submit_payload(input, webhook_url, idempotency_key)
         path = f"/v1/models/{quote(model, safe='')}"
-        attempt = 0
+        retries = _SubmitRetries(self.max_retries, self.retry_delay)
         while True:
             try:
                 response = self._http.post(path, json=body, headers=headers)
                 _raise_for_status(response)
                 return SubmitResponse.from_dict(_parse_json(response))
             except Exception as exc:  # noqa: BLE001 - re-raised unless transient
-                if not _is_retryable_poll_error(exc) or attempt >= self.max_retries:
+                _attach_idempotency_key(exc, headers["Idempotency-Key"])
+                delay = retries.next_delay(exc)
+                if delay is None:
                     raise
-                time.sleep(_poll_backoff(exc, attempt, self.retry_delay))
-                attempt += 1
+                time.sleep(delay)
 
     def status(self, request_id: str) -> StatusResponse:
         """Fetch the current status of a queued request."""
@@ -310,7 +434,10 @@ class Clipia:
 
         Calls ``on_queue_update`` (if given) on every poll with the latest
         :class:`StatusResponse`. Raises :class:`ClipiaTimeoutError` if the
-        request does not finish within ``timeout`` seconds.
+        request does not finish within ``timeout`` seconds: no pause outlasts
+        it, though a request in flight can overrun it by the client's HTTP
+        timeout. A :class:`ClipiaApiError` raised after a successful submit
+        carries ``request_id``.
         """
         job = self.submit(
             model,
@@ -318,32 +445,30 @@ class Clipia:
             webhook_url=webhook_url,
             idempotency_key=idempotency_key,
         )
-        deadline = time.monotonic() + timeout
-        # Consecutive transient failures while polling. A single 5xx/429/network
-        # blip on an in-flight request must not lose the request_id.
-        transient_failures = 0
+        retries = _PollRetries(job.request_id, timeout, poll_interval)
         while True:
-            try:
-                status = self.status(job.request_id)
-                transient_failures = 0
-            except Exception as exc:  # noqa: BLE001 - re-raised unless transient
-                if (
-                    not _is_retryable_poll_error(exc)
-                    or transient_failures >= MAX_POLL_RETRIES
-                ):
-                    raise
-                transient_failures += 1
-                if time.monotonic() >= deadline:
-                    raise ClipiaTimeoutError(job.request_id, timeout) from exc
-                time.sleep(_poll_backoff(exc, transient_failures, poll_interval))
-                continue
+            status = self._poll_step(lambda: self.status(job.request_id), retries)
             if on_queue_update is not None:
                 on_queue_update(status)
             if status.is_terminal:
-                return self.result(job.request_id)
-            if time.monotonic() >= deadline:
-                raise ClipiaTimeoutError(job.request_id, timeout)
-            time.sleep(poll_interval)
+                return self._poll_step(lambda: self.result(job.request_id), retries)
+            retries.raise_if_past_deadline()
+            time.sleep(retries.bounded(poll_interval))
+
+    def _poll_step(self, call: Callable[[], Any], retries: _PollRetries) -> Any:
+        """One read of ``subscribe`` under the shared transient-retry policy."""
+        while True:
+            try:
+                value = call()
+                retries.succeeded()
+                return value
+            except Exception as exc:  # noqa: BLE001 - re-raised unless transient
+                delay = retries.next_delay(exc)
+                if delay is None:
+                    raise
+                retries.raise_if_past_deadline(exc)
+                time.sleep(delay)
+                retries.raise_if_past_deadline(exc)
 
 
 __all__ = ["Clipia"]
