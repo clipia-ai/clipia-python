@@ -239,15 +239,16 @@ except ClipiaApiError as e:
 
 | Status | `e.code`                                                        | Meaning                                                            |
 | ------ | --------------------------------------------------------------- | ------------------------------------------------------------------ |
-| 400    | `invalid_request`, `model_input_invalid`, `webhook_url_invalid` | Fix the request body                                               |
+| 400    | `invalid_request`                                               | Fix the request; the reason (e.g. `webhook_url_invalid`) is in `e.message` |
 | 401    | `invalid_api_key`                                               | Missing or revoked key                                             |
 | 402    | `insufficient_credits`                                          | Top up credits                                                     |
 | 402    | `subscription_required`                                         | An active subscription is required — topping up does not help |
 | 402    | `insufficient_quota`                                            | The request doesn't fit the key's budget |
 | 403    | `insufficient_scope`                                            | The key lacks the required scope                                   |
-| 404    | `not_found`, `model_not_found`                                  | Unknown request id or model slug                                   |
+| 404    | `not_found`                                                     | Unknown request id or model slug; `e.message` says which           |
 | 409    | `idempotency_key_reuse`                                         | Same `Idempotency-Key`, different body                             |
 | 409    | `request_in_progress`                                           | The first attempt is still running; `submit()` waits it out for up to 60 s |
+| 422    | `model_input_invalid`                                           | Parameters don't match the model                                   |
 | 429    | `rate_limit_exceeded`                                           | Per-key / per-account request rate; `e.retry_after` holds the wait |
 | 429    | `concurrency_limit_exceeded`                                    | Too many generations in flight; wait for one to finish             |
 | 5xx    | `internal_error`, `service_unavailable`                         | Retried automatically by `submit()`/`subscribe()`                  |
