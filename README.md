@@ -155,7 +155,7 @@ speech = client.subscribe(
 print(speech.output["audio"]["url"], speech.output["audio"].get("format"))
 
 music = client.subscribe(
-    "suno-music",
+    "suno-v6",
     input={"prompt": "warm lo-fi beat for a product demo", "instrumental": True},
 )
 print(music.output["audio"]["url"])
