@@ -111,7 +111,7 @@ if any(w.code == "audio_dropped" for w in result.warnings):
 ```
 
 The unified catalog also returns OpenAI-compatible text models such as
-`gpt-5.6-sol`; their entries use `id`, `context_length` and per-token
+`gpt-6.2-sol`; their entries use `id`, `context_length` and per-token
 `pricing`. Use the standard OpenAI Python SDK with
 `base_url="https://api.clipia.ai/v1"` for chat completions.
 
