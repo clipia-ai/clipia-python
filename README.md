@@ -25,7 +25,8 @@ Requires Python 3.9+.
 
 ## Authentication
 
-Create an API key in the Clipia Developer Console (`clipia.ai/developer`, API keys tab). The key is
+Create an API key in the API keys section of the Clipia Developer Console
+(`clipia.ai/developer/keys`). The key is
 shown once — store it as a server-side secret (never ship it to browsers or
 mobile apps). It is sent as `Authorization: Bearer <key>`.
 
