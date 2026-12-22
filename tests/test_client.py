@@ -88,6 +88,38 @@ def test_submit_explicit_idempotency_key_and_webhook() -> None:
 
 
 @respx.mock
+def test_submit_max_credits_and_cost_exceeds_limit() -> None:
+    """#5943: max_credits goes in the body; 402 cost_exceeds_limit is not retried."""
+    route = respx.post(f"{BASE_URL}/v1/models/seedance-2-fast-t2v").mock(
+        return_value=httpx.Response(
+            402,
+            json={
+                "error": {
+                    "type": "billing_error",
+                    "code": "cost_exceeds_limit",
+                    "message": "The estimated cost is 30 credits, above max_credits 10.",
+                    "cost": 30,
+                    "max_credits": 10,
+                }
+            },
+        )
+    )
+    client = make_client()
+    with pytest.raises(ClipiaApiError) as exc:
+        client.submit("seedance-2-fast-t2v", input={"prompt": "x"}, max_credits=10)
+    import json
+
+    assert json.loads(route.calls.last.request.content) == {
+        "input": {"prompt": "x"},
+        "max_credits": 10,
+    }
+    assert route.call_count == 1
+    assert exc.value.status == 402
+    assert exc.value.code == "cost_exceeds_limit"
+    assert exc.value.body["error"]["cost"] == 30
+
+
+@respx.mock
 def test_status() -> None:
     respx.get(f"{BASE_URL}/v1/requests/{RID}/status").mock(
         return_value=httpx.Response(
@@ -876,3 +908,220 @@ def test_subscribe_deadline_bounds_the_pause_between_polls(monkeypatch: pytest.M
     with pytest.raises(ClipiaTimeoutError):
         make_client().subscribe("nano-banana-2", input={"prompt": "x"}, poll_interval=30.0, timeout=0.05)
     assert sleeps and all(seconds <= 0.05 for seconds in sleeps)
+
+
+LIST_PAGE = {
+    "object": "list",
+    "data": [
+        {
+            "request_id": RID,
+            "status": "COMPLETED",
+            "media_kind": "image",
+            "model": "nano-banana-2",
+            "prompt": "A red fox in fresh snow",
+            "preview_url": "https://media.clipia.ai/works/x.webp",
+            "output": {"images": [{"url": "https://media.clipia.ai/works/x.webp"}]},
+            "cost": 2,
+            "created_at": "2026-06-01T12:00:00.000Z",
+            "completed_at": "2026-06-01T12:00:18.000Z",
+        },
+        {
+            "request_id": "a1b2c3d4-e5f6-4a7b-8c9d-0e1f2a3b4c5d",
+            "status": "IN_PROGRESS",
+            "media_kind": "video",
+            "model": "seedance-2-fast-i2v",
+            "prompt": "The fox runs",
+            "preview_url": None,
+            "output": {},
+            "cost": 23,
+            "created_at": "2026-06-01T11:59:00.000Z",
+            "completed_at": None,
+            "stage": "processing",
+        },
+    ],
+    "has_more": True,
+    "next_cursor": "abc_-1",
+}
+
+
+@respx.mock
+def test_list_requests_without_filters() -> None:
+    route = respx.get(f"{BASE_URL}/v1/requests").mock(
+        return_value=httpx.Response(200, json=LIST_PAGE)
+    )
+    page = make_client().list_requests()
+
+    assert route.calls.last.request.url.query == b""
+    assert page.has_more is True
+    assert page.next_cursor == "abc_-1"
+    assert [item.request_id for item in page.items] == [
+        RID,
+        "a1b2c3d4-e5f6-4a7b-8c9d-0e1f2a3b4c5d",
+    ]
+    first, second = page.items
+    assert first.is_terminal is True
+    assert first.preview_url.endswith("x.webp")
+    assert first.output["images"][0]["url"].endswith("x.webp")
+    assert second.stage == "processing"
+    assert second.preview_url is None
+    assert second.is_terminal is False
+
+
+@respx.mock
+def test_list_requests_passes_filters_as_query() -> None:
+    route = respx.get(f"{BASE_URL}/v1/requests").mock(
+        return_value=httpx.Response(
+            200, json={"object": "list", "data": [], "has_more": False, "next_cursor": None}
+        )
+    )
+    page = make_client().list_requests(
+        type="video", status="COMPLETED", limit=5, cursor="prev_cursor-1"
+    )
+
+    params = dict(route.calls.last.request.url.params)
+    assert params == {
+        "type": "video",
+        "status": "COMPLETED",
+        "limit": "5",
+        "cursor": "prev_cursor-1",
+    }
+    assert page.items == []
+    assert page.has_more is False
+    assert page.next_cursor is None
+
+
+@respx.mock
+def test_list_requests_surfaces_insufficient_scope() -> None:
+    respx.get(f"{BASE_URL}/v1/requests").mock(
+        return_value=httpx.Response(
+            403,
+            json={
+                "error": {
+                    "type": "permission_error",
+                    "code": "insufficient_scope",
+                    "message": "scope read",
+                }
+            },
+        )
+    )
+    with pytest.raises(ClipiaApiError) as excinfo:
+        make_client().list_requests()
+    assert excinfo.value.status == 403
+    assert excinfo.value.code == "insufficient_scope"
+
+
+# -- avatars (#6655) ------------------------------------------------------------
+
+AVATAR = "3f0c9a52-7d1e-4b8a-9c2f-5e6d7a8b9c01"
+
+
+@respx.mock
+def test_avatars_create_sends_an_idempotency_key_estimate_does_not() -> None:
+    import json
+
+    created = respx.post(f"{BASE_URL}/v1/avatars").mock(
+        return_value=httpx.Response(200, json={"avatar_id": AVATAR, "cost_credits": 20})
+    )
+    estimate = respx.post(f"{BASE_URL}/v1/avatars/estimate").mock(
+        return_value=httpx.Response(200, json={"credits": 45})
+    )
+    client = make_client()
+    body = {"name": "Mira", "description": "A red-haired woman of about 30"}
+
+    assert client.avatars.create(body)["avatar_id"] == AVATAR
+    request = created.calls.last.request
+    assert json.loads(request.content) == body
+    assert len(request.headers["idempotency-key"]) == 36
+
+    assert client.avatars.estimate(body)["credits"] == 45
+    assert "idempotency-key" not in estimate.calls.last.request.headers
+
+
+@respx.mock
+def test_avatars_max_credits_goes_in_the_body() -> None:
+    import json
+
+    created = respx.post(f"{BASE_URL}/v1/avatars").mock(
+        return_value=httpx.Response(200, json={"avatar_id": AVATAR, "cost_credits": 20})
+    )
+    works = respx.post(f"{BASE_URL}/v1/avatars/{AVATAR}/generate").mock(
+        return_value=httpx.Response(200, json={"status": "started", "request_ids": []})
+    )
+    client = make_client()
+    body = {"name": "Mira", "description": "A red-haired woman of about 30"}
+
+    client.avatars.create(body, max_credits=50)
+    assert json.loads(created.calls.last.request.content) == {**body, "max_credits": 50}
+    assert body == {"name": "Mira", "description": "A red-haired woman of about 30"}
+
+    client.avatars.generate(AVATAR, {"kind": "photo"}, max_credits=12)
+    assert json.loads(works.calls.last.request.content) == {"kind": "photo", "max_credits": 12}
+
+
+@respx.mock
+def test_avatars_get_update_delete() -> None:
+    card = respx.get(f"{BASE_URL}/v1/avatars/{AVATAR}").mock(
+        return_value=httpx.Response(200, json={"avatar_id": AVATAR, "assets": []})
+    )
+    patch = respx.patch(f"{BASE_URL}/v1/avatars/{AVATAR}").mock(
+        return_value=httpx.Response(200, json={"action": "rename", "avatar": {}})
+    )
+    delete = respx.delete(f"{BASE_URL}/v1/avatars/{AVATAR}").mock(
+        return_value=httpx.Response(200, json={"action": "delete", "deleted": True})
+    )
+    client = make_client()
+
+    client.avatars.get(AVATAR, wait_seconds=20, include_options=True)
+    assert dict(card.calls.last.request.url.params) == {
+        "wait_seconds": "20",
+        "include_options": "true",
+    }
+    client.avatars.update(AVATAR, {"name": "Anna Smith"})
+    assert patch.called
+
+    with pytest.raises(ValueError):
+        client.avatars.delete(AVATAR, confirm_name="")
+    client.avatars.delete(AVATAR, confirm_name="Anna Smith", delete_photos=False)
+    assert dict(delete.calls.last.request.url.params) == {
+        "confirm_name": "Anna Smith",
+        "delete_photos": "false",
+    }
+
+
+@respx.mock
+def test_avatars_generate_keeps_the_key_on_the_error() -> None:
+    respx.post(f"{BASE_URL}/v1/avatars/{AVATAR}/generate").mock(
+        return_value=httpx.Response(
+            402,
+            json={
+                "error": {
+                    "type": "billing_error",
+                    "code": "insufficient_credits",
+                    "message": "Top up",
+                }
+            },
+        )
+    )
+    client = make_client()
+    with pytest.raises(ClipiaApiError) as raised:
+        client.avatars.generate(AVATAR, {"kind": "portrait"}, idempotency_key="k-1")
+    assert raised.value.idempotency_key == "k-1"  # type: ignore[attr-defined]
+    assert respx.calls.last.request.headers["idempotency-key"] == "k-1"
+
+
+@respx.mock
+def test_avatars_wardrobe_and_generate_estimate() -> None:
+    respx.post(f"{BASE_URL}/v1/avatars/{AVATAR}/generate/estimate").mock(
+        return_value=httpx.Response(200, json={"kind": "talking", "credits": None})
+    )
+    added = respx.post(f"{BASE_URL}/v1/avatars/wardrobe").mock(
+        return_value=httpx.Response(200, json={"action": "add_wardrobe_item"})
+    )
+    removed = respx.delete(f"{BASE_URL}/v1/avatars/wardrobe/item-1").mock(
+        return_value=httpx.Response(200, json={"action": "remove_wardrobe_item"})
+    )
+    client = make_client()
+    assert client.avatars.estimate_generate(AVATAR, {"kind": "talking"})["credits"] is None
+    client.avatars.add_wardrobe_item({"kind": "outfit", "image_url": "https://example.com/c.jpg"})
+    client.avatars.remove_wardrobe_item("item-1")
+    assert added.called and removed.called

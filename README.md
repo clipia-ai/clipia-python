@@ -65,6 +65,24 @@ status = client.status(job.request_id)   # IN_QUEUE | IN_PROGRESS | COMPLETED | 
 result = client.result(job.request_id)   # result.pending == True while still running (HTTP 202)
 ```
 
+### Your generations
+
+`list_requests` pages through the account's generations, newest first
+(`GET /v1/requests`, needs the `read` scope that keys have by default). Each
+entry has the `result()` fields plus `media_kind`, a prompt excerpt and
+`preview_url`:
+
+```python
+cursor = None
+while True:
+    page = client.list_requests(type="video", status="COMPLETED", limit=20, cursor=cursor)
+    for item in page.items:
+        print(item.request_id, item.preview_url)
+    if page.next_cursor is None:
+        break
+    cursor = page.next_cursor
+```
+
 > A generation cannot be canceled: credits are reserved the moment it starts
 > and the underlying compute cannot be interrupted. Submit deliberately — and
 > use a `clipia_test_…` sandbox key while iterating.
@@ -166,6 +184,29 @@ Text-to-speech is billed per 1000 characters of the narration text; the model
 catalog exposes the bounds in `text_limits`, and `client.models.estimate()`
 returns the exact credit cost before you submit.
 
+### Avatars
+
+A reusable character of the Avatars section: Clipia makes a portrait and a
+character sheet once, then every work keeps the person's look. Photos only of the
+user or of an adult who allowed it — pass both consent flags after the user
+confirmed them. A test key reads and estimates, but does not create or change
+avatars.
+
+```python
+body = {"name": "Mira", "description": "A red-haired woman of about 30"}
+print(client.avatars.estimate(body))          # {"credits": ..., "cost_credits": ..., ...}
+avatar = client.avatars.create(body)
+
+card = client.avatars.get(avatar["avatar_id"], wait_seconds=30)
+while card["status"] == "creating":
+    card = client.avatars.get(avatar["avatar_id"], wait_seconds=30)
+
+work = client.avatars.generate(
+    avatar["avatar_id"], {"kind": "photo", "location_text": "a cozy cafe by the window"}
+)
+result = client.result(work["request_id"])  # pending=True until the work finishes
+```
+
 ## Idempotency and retries
 
 Every `submit()` / `subscribe()` call fixes **one** UUID v4 `Idempotency-Key`
@@ -200,6 +241,18 @@ client.submit("nano-banana-2", input={"prompt": "x"}, idempotency_key="order-42"
 ```
 
 The same key with a _different_ body is rejected with `409 idempotency_key_reuse`.
+
+`max_credits` caps the cost of one call: when the estimate (the price
+`models.estimate()` returns) is above it, the API answers
+`402 cost_exceeds_limit` and nothing is started or charged.
+
+```python
+client.submit("seedance-2-fast-t2v", input={"prompt": "x", "duration": 5}, max_credits=50)
+```
+
+`client.avatars.create()` and `client.avatars.generate()` take the same
+`max_credits`; the price is the section quote that `avatars.estimate()` /
+`avatars.estimate_generate()` return.
 
 ## Webhooks
 
@@ -245,6 +298,7 @@ except ClipiaApiError as e:
 | 402    | `insufficient_credits`                                          | Top up credits                                                     |
 | 402    | `subscription_required`                                         | An active subscription is required — topping up does not help |
 | 402    | `insufficient_quota`                                            | The request doesn't fit the key's budget |
+| 402    | `cost_exceeds_limit`                                            | The cost is above `max_credits`; nothing started or charged, the cost is in `e.body["error"]["cost"]` |
 | 403    | `insufficient_scope`                                            | The key lacks the required scope                                   |
 | 404    | `not_found`                                                     | Unknown request id or model slug; `e.message` says which           |
 | 409    | `idempotency_key_reuse`                                         | Same `Idempotency-Key`, different body                             |

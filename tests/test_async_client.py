@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import json
 
 import httpx
 import pytest
@@ -34,6 +35,32 @@ async def test_async_submit_sends_bearer_header() -> None:
         route.calls.last.request.headers["authorization"]
         == "Bearer clipia_live_test_key"
     )
+
+
+@respx.mock
+@pytest.mark.asyncio
+async def test_async_submit_and_subscribe_send_max_credits() -> None:
+    """#5943: the spending limit of the call reaches the body of both helpers."""
+    import json
+
+    route = respx.post(f"{BASE_URL}/v1/models/nano-banana-2").mock(
+        return_value=httpx.Response(
+            200, json={"request_id": RID, "status": "COMPLETED", "cost": 2}
+        )
+    )
+    respx.get(f"{BASE_URL}/v1/requests/{RID}/status").mock(
+        return_value=httpx.Response(200, json={"request_id": RID, "status": "COMPLETED"})
+    )
+    respx.get(f"{BASE_URL}/v1/requests/{RID}").mock(
+        return_value=httpx.Response(200, json={"request_id": RID, "status": "COMPLETED"})
+    )
+    async with make_client() as client:
+        await client.submit("nano-banana-2", input={"prompt": "x"}, max_credits=5)
+        assert json.loads(route.calls.last.request.content)["max_credits"] == 5
+        await client.subscribe(
+            "nano-banana-2", input={"prompt": "x"}, max_credits=7, poll_interval=0
+        )
+        assert json.loads(route.calls.last.request.content)["max_credits"] == 7
 
 
 @respx.mock
@@ -363,3 +390,88 @@ async def test_async_subscribe_deadline_bounds_a_pause_the_server_asked_for() ->
                 timeout=5.0,
             )
     assert exc.value.request_id == RID
+
+
+@respx.mock
+@pytest.mark.asyncio
+async def test_async_list_requests_passes_filters() -> None:
+    route = respx.get(f"{BASE_URL}/v1/requests").mock(
+        return_value=httpx.Response(
+            200,
+            json={
+                "object": "list",
+                "data": [
+                    {
+                        "request_id": RID,
+                        "status": "FAILED",
+                        "media_kind": "video",
+                        "model": "seedance-2-fast-i2v",
+                        "prompt": "x",
+                        "preview_url": None,
+                        "output": {},
+                        "cost": 0,
+                        "created_at": "2026-06-01T12:00:00.000Z",
+                        "completed_at": "2026-06-01T12:00:30.000Z",
+                        "error": {"code": "generation_failed", "message": "Generation failed."},
+                    }
+                ],
+                "has_more": False,
+                "next_cursor": None,
+            },
+        )
+    )
+    async with make_client() as client:
+        page = await client.list_requests(type="video", limit=1)
+
+    assert dict(route.calls.last.request.url.params) == {"type": "video", "limit": "1"}
+    assert page.items[0].error == {"code": "generation_failed", "message": "Generation failed."}
+    assert page.items[0].is_terminal is True
+    assert page.next_cursor is None
+
+
+# -- avatars (#6655) ------------------------------------------------------------
+
+AVATAR = "3f0c9a52-7d1e-4b8a-9c2f-5e6d7a8b9c01"
+
+
+@respx.mock
+@pytest.mark.asyncio
+async def test_async_avatars_mirror_the_sync_resource() -> None:
+    created = respx.post(f"{BASE_URL}/v1/avatars").mock(
+        return_value=httpx.Response(200, json={"avatar_id": AVATAR})
+    )
+    card = respx.get(f"{BASE_URL}/v1/avatars/{AVATAR}").mock(
+        return_value=httpx.Response(200, json={"avatar_id": AVATAR, "assets": []})
+    )
+    delete = respx.delete(f"{BASE_URL}/v1/avatars/{AVATAR}").mock(
+        return_value=httpx.Response(200, json={"action": "delete", "deleted": True})
+    )
+    generate = respx.post(f"{BASE_URL}/v1/avatars/{AVATAR}/generate").mock(
+        return_value=httpx.Response(
+            409,
+            json={
+                "error": {
+                    "type": "idempotency_error",
+                    "code": "idempotency_key_reuse",
+                    "message": "reuse",
+                }
+            },
+        )
+    )
+    async with make_client() as client:
+        await client.avatars.create({"name": "Mira", "description": "x"})
+        assert len(created.calls.last.request.headers["idempotency-key"]) == 36
+        # #5943: предел трат — полем тела, как у синхронного клиента.
+        await client.avatars.create({"name": "Mira", "description": "x"}, max_credits=50)
+        assert json.loads(created.calls.last.request.content)["max_credits"] == 50
+        await client.avatars.get(AVATAR, limit=5, include_options=False)
+        assert dict(card.calls.last.request.url.params) == {
+            "include_options": "false",
+            "limit": "5",
+        }
+        await client.avatars.delete(AVATAR, confirm_name="Mira")
+        assert dict(delete.calls.last.request.url.params) == {"confirm_name": "Mira"}
+        with pytest.raises(ClipiaApiError) as raised:
+            await client.avatars.generate(AVATAR, {"kind": "portrait"}, idempotency_key="k-2")
+    assert raised.value.idempotency_key == "k-2"  # type: ignore[attr-defined]
+    assert generate.called

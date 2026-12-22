@@ -15,9 +15,20 @@ import httpx
 from ._errors import ClipiaApiError, ClipiaTimeoutError
 from ._types import (
     Account,
+    AvatarCard,
+    AvatarChanged,
+    AvatarCreated,
+    AvatarDeleted,
+    AvatarEstimate,
+    AvatarGenerateEstimate,
+    AvatarGenerateResponse,
+    AvatarList,
+    AvatarWardrobeItemAdded,
+    AvatarWardrobeItemRemoved,
     EstimateResponse,
     Model,
     ModelList,
+    RequestList,
     ResultResponse,
     StatusResponse,
     SubmitResponse,
@@ -244,6 +255,24 @@ class _PollRetries:
             raise ClipiaTimeoutError(self.request_id, self._timeout) from cause
 
 
+def _list_requests_params(
+    type: Optional[str],  # noqa: A002 - mirrors the API query parameter
+    status: Optional[str],
+    limit: Optional[int],
+    cursor: Optional[str],
+) -> Dict[str, str]:
+    params: Dict[str, str] = {}
+    if type is not None:
+        params["type"] = type
+    if status is not None:
+        params["status"] = status
+    if limit is not None:
+        params["limit"] = str(limit)
+    if cursor is not None:
+        params["cursor"] = cursor
+    return params
+
+
 def _validate_retry_config(max_retries: int, retry_delay: float) -> None:
     if not isinstance(max_retries, int) or isinstance(max_retries, bool) or max_retries < 0:
         raise ValueError("max_retries must be a non-negative integer")
@@ -255,12 +284,15 @@ def _submit_payload(
     input: Dict[str, Any],  # noqa: A002
     webhook_url: Optional[str],
     idempotency_key: Optional[str],
+    max_credits: Optional[int] = None,
 ) -> tuple:
     """Body and headers of a submit call. The Idempotency-Key is fixed once per
     call so every retry of that call resolves to the same ``request_id``."""
     body: Dict[str, Any] = {"input": input}
     if webhook_url is not None:
         body["webhook_url"] = webhook_url
+    if max_credits is not None:
+        body["max_credits"] = max_credits
     headers = {"Idempotency-Key": idempotency_key or _new_idempotency_key()}
     return body, headers
 
@@ -299,6 +331,166 @@ class _Account:
 
     def get(self) -> Account:
         return self._client._get_json("/v1/account")
+
+
+def _avatar_path(avatar_id: str) -> str:
+    return f"/v1/avatars/{quote(avatar_id, safe='')}"
+
+
+def _with_max_credits(body: Dict[str, Any], max_credits: Optional[int]) -> Dict[str, Any]:
+    """Тело платного вызова аватаров с пределом трат (#5943), как у ``submit()``."""
+    if max_credits is None:
+        return body
+    return {**body, "max_credits": max_credits}
+
+
+def _avatar_card_query(
+    wait_seconds: Optional[int],
+    wait_for: Optional[str],
+    include_options: Optional[bool],
+    asset_kind: Optional[str],
+    limit: Optional[int],
+    offset: Optional[int],
+) -> Dict[str, str]:
+    """Query of ``GET /v1/avatars/{avatar_id}``; ``None`` leaves a field out."""
+    query: Dict[str, str] = {}
+    for name, value in (
+        ("wait_seconds", wait_seconds),
+        ("wait_for", wait_for),
+        ("include_options", include_options),
+        ("asset_kind", asset_kind),
+        ("limit", limit),
+        ("offset", offset),
+    ):
+        if value is None:
+            continue
+        query[name] = ("true" if value else "false") if isinstance(value, bool) else str(value)
+    return query
+
+
+def _avatar_delete_query(confirm_name: str, delete_photos: Optional[bool]) -> Dict[str, str]:
+    if not isinstance(confirm_name, str) or not confirm_name:
+        raise ValueError("avatars.delete: confirm_name (the avatar's exact name) is required")
+    query = {"confirm_name": confirm_name}
+    if delete_photos is not None:
+        query["delete_photos"] = "true" if delete_photos else "false"
+    return query
+
+
+class _Avatars:
+    """Sub-resource: ``client.avatars`` — avatars of the Avatars section
+    (``/v1/avatars``, the same logic as the MCP avatar tools).
+
+    Paid calls (``create``, ``generate``) send one ``Idempotency-Key`` per call
+    (pass ``idempotency_key`` to retry safely; it is kept on the exception).
+    A test key reads and estimates, but does not create or change avatars."""
+
+    def __init__(self, client: "Clipia") -> None:
+        self._client = client
+
+    def _post(self, path: str, body: Dict[str, Any], key: Optional[str] = None) -> Any:
+        headers = {"Idempotency-Key": key} if key else None
+        try:
+            response = self._client._http.post(path, json=body, headers=headers)
+            _raise_for_status(response)
+        except Exception as exc:  # noqa: BLE001 - re-raised with the key
+            if key:
+                _attach_idempotency_key(exc, key)
+            raise
+        return _parse_json(response)
+
+    def list(self) -> AvatarList:
+        return self._client._get_json("/v1/avatars")
+
+    def create(
+        self,
+        body: Dict[str, Any],
+        *,
+        idempotency_key: Optional[str] = None,
+        max_credits: Optional[int] = None,
+    ) -> AvatarCreated:
+        """Create an avatar from 1–4 photos (both consent flags confirmed by the
+        user) or a ``description``; spends credits (the portrait now, the
+        character sheet when the portrait is ready). ``max_credits`` is the
+        spending limit of the call: above it — ``402 cost_exceeds_limit``,
+        nothing is created or charged."""
+        return self._post(
+            "/v1/avatars",
+            _with_max_credits(body, max_credits),
+            idempotency_key or _new_idempotency_key(),
+        )
+
+    def estimate(self, body: Dict[str, Any]) -> AvatarEstimate:
+        """Price of ``create``; creates and charges nothing."""
+        return self._post("/v1/avatars/estimate", body)
+
+    def get(
+        self,
+        avatar_id: str,
+        *,
+        wait_seconds: Optional[int] = None,
+        wait_for: Optional[str] = None,
+        include_options: Optional[bool] = None,
+        asset_kind: Optional[str] = None,
+        limit: Optional[int] = None,
+        offset: Optional[int] = None,
+    ) -> AvatarCard:
+        response = self._client._http.get(
+            _avatar_path(avatar_id),
+            params=_avatar_card_query(
+                wait_seconds, wait_for, include_options, asset_kind, limit, offset
+            ),
+        )
+        _raise_for_status(response)
+        return _parse_json(response)
+
+    def update(self, avatar_id: str, body: Dict[str, Any]) -> AvatarChanged:
+        """One change per call: ``name``, ``voice_id`` or ``portrait_asset_id``."""
+        response = self._client._http.patch(_avatar_path(avatar_id), json=body)
+        _raise_for_status(response)
+        return _parse_json(response)
+
+    def delete(
+        self, avatar_id: str, *, confirm_name: str, delete_photos: Optional[bool] = None
+    ) -> AvatarDeleted:
+        """Delete for good; ``confirm_name`` must equal the avatar's name."""
+        response = self._client._http.delete(
+            _avatar_path(avatar_id), params=_avatar_delete_query(confirm_name, delete_photos)
+        )
+        _raise_for_status(response)
+        return _parse_json(response)
+
+    def generate(
+        self,
+        avatar_id: str,
+        body: Dict[str, Any],
+        *,
+        idempotency_key: Optional[str] = None,
+        max_credits: Optional[int] = None,
+    ) -> AvatarGenerateResponse:
+        """Start works with a ready avatar (``kind`` and its fields); read each
+        ``request_id`` with :meth:`Clipia.result`. ``max_credits`` is the
+        spending limit of the call: above the section quote — ``402
+        cost_exceeds_limit``, nothing is started or charged."""
+        return self._post(
+            f"{_avatar_path(avatar_id)}/generate",
+            _with_max_credits(body, max_credits),
+            idempotency_key or _new_idempotency_key(),
+        )
+
+    def estimate_generate(self, avatar_id: str, body: Dict[str, Any]) -> AvatarGenerateEstimate:
+        """Price of ``generate``; ``credits`` is ``None`` when your file sets it."""
+        return self._post(f"{_avatar_path(avatar_id)}/generate/estimate", body)
+
+    def add_wardrobe_item(self, body: Dict[str, Any]) -> AvatarWardrobeItemAdded:
+        return self._post("/v1/avatars/wardrobe", body)
+
+    def remove_wardrobe_item(self, wardrobe_item_id: str) -> AvatarWardrobeItemRemoved:
+        response = self._client._http.delete(
+            f"/v1/avatars/wardrobe/{quote(wardrobe_item_id, safe='')}"
+        )
+        _raise_for_status(response)
+        return _parse_json(response)
 
 
 class Clipia:
@@ -346,6 +538,7 @@ class Clipia:
         )
         self.models = _Models(self)
         self.account = _Account(self)
+        self.avatars = _Avatars(self)
 
     def __repr__(self) -> str:
         # Deliberately omit the API key so it never leaks via repr/logging.
@@ -377,6 +570,7 @@ class Clipia:
         *,
         webhook_url: Optional[str] = None,
         idempotency_key: Optional[str] = None,
+        max_credits: Optional[int] = None,
     ) -> SubmitResponse:
         """Queue a generation. Returns immediately with a ``request_id``.
 
@@ -385,8 +579,15 @@ class Clipia:
         so a retry can never enqueue or charge twice. ``409 request_in_progress``
         — the first attempt is still being processed — is waited out for up to
         60 s. The exception of a failed call carries ``idempotency_key``.
+
+        ``max_credits`` is the spending limit of this call: when the estimated
+        cost (the price ``models.estimate`` returns) is above it, the API
+        answers ``402 cost_exceeds_limit`` (``error.cost`` in ``body``) and
+        starts and charges nothing.
         """
-        body, headers = _submit_payload(input, webhook_url, idempotency_key)
+        body, headers = _submit_payload(
+            input, webhook_url, idempotency_key, max_credits
+        )
         path = f"/v1/models/{quote(model, safe='')}"
         retries = _SubmitRetries(self.max_retries, self.retry_delay)
         while True:
@@ -419,6 +620,23 @@ class Clipia:
         _raise_for_status(response)
         return ResultResponse.from_dict(_parse_json(response))
 
+    def list_requests(
+        self,
+        *,
+        type: Optional[str] = None,  # noqa: A002 - mirrors the API query parameter
+        status: Optional[str] = None,
+        limit: Optional[int] = None,
+        cursor: Optional[str] = None,
+    ) -> RequestList:
+        """Own generations of the key's account, newest first (``GET /v1/requests``,
+        scope ``read``). Filter by ``type`` (``image``, ``video``, ``audio``,
+        ``music``) and ``status``; follow ``next_cursor`` until it is ``None``."""
+        response = self._http.get(
+            "/v1/requests", params=_list_requests_params(type, status, limit, cursor)
+        )
+        _raise_for_status(response)
+        return RequestList.from_dict(_parse_json(response))
+
     def subscribe(
         self,
         model: str,
@@ -426,6 +644,7 @@ class Clipia:
         *,
         webhook_url: Optional[str] = None,
         idempotency_key: Optional[str] = None,
+        max_credits: Optional[int] = None,
         on_queue_update: Optional[OnQueueUpdate] = None,
         poll_interval: float = DEFAULT_POLL_INTERVAL,
         timeout: float = DEFAULT_SUBSCRIBE_TIMEOUT,
@@ -444,6 +663,7 @@ class Clipia:
             input,
             webhook_url=webhook_url,
             idempotency_key=idempotency_key,
+            max_credits=max_credits,
         )
         retries = _PollRetries(job.request_id, timeout, poll_interval)
         while True:

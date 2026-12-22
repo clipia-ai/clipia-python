@@ -15,19 +15,36 @@ from ._client import (
     DEFAULT_MAX_RETRIES,
     DEFAULT_RETRY_DELAY,
     _attach_idempotency_key,
+    _avatar_card_query,
+    _avatar_delete_query,
+    _avatar_path,
+    _list_requests_params,
+    _new_idempotency_key,
     _parse_retry_after,
     _PollRetries,
     _submit_payload,
     _SubmitRetries,
+    _with_max_credits,
     _validate_base_url,
     _validate_retry_config,
 )
 from ._errors import ClipiaApiError
 from ._types import (
     Account,
+    AvatarCard,
+    AvatarChanged,
+    AvatarCreated,
+    AvatarDeleted,
+    AvatarEstimate,
+    AvatarGenerateEstimate,
+    AvatarGenerateResponse,
+    AvatarList,
+    AvatarWardrobeItemAdded,
+    AvatarWardrobeItemRemoved,
     EstimateResponse,
     Model,
     ModelList,
+    RequestList,
     ResultResponse,
     StatusResponse,
     SubmitResponse,
@@ -91,6 +108,106 @@ class _AsyncAccount:
         return await self._client._get_json("/v1/account")
 
 
+class _AsyncAvatars:
+    """Async mirror of :class:`clipia._client._Avatars` (``client.avatars``)."""
+
+    def __init__(self, client: "AsyncClipia") -> None:
+        self._client = client
+
+    async def _post(self, path: str, body: Dict[str, Any], key: Optional[str] = None) -> Any:
+        headers = {"Idempotency-Key": key} if key else None
+        try:
+            response = await self._client._http.post(path, json=body, headers=headers)
+            _raise_for_status(response)
+        except Exception as exc:  # noqa: BLE001 - re-raised with the key
+            if key:
+                _attach_idempotency_key(exc, key)
+            raise
+        return _parse_json(response)
+
+    async def list(self) -> AvatarList:
+        return await self._client._get_json("/v1/avatars")
+
+    async def create(
+        self,
+        body: Dict[str, Any],
+        *,
+        idempotency_key: Optional[str] = None,
+        max_credits: Optional[int] = None,
+    ) -> AvatarCreated:
+        return await self._post(
+            "/v1/avatars",
+            _with_max_credits(body, max_credits),
+            idempotency_key or _new_idempotency_key(),
+        )
+
+    async def estimate(self, body: Dict[str, Any]) -> AvatarEstimate:
+        return await self._post("/v1/avatars/estimate", body)
+
+    async def get(
+        self,
+        avatar_id: str,
+        *,
+        wait_seconds: Optional[int] = None,
+        wait_for: Optional[str] = None,
+        include_options: Optional[bool] = None,
+        asset_kind: Optional[str] = None,
+        limit: Optional[int] = None,
+        offset: Optional[int] = None,
+    ) -> AvatarCard:
+        response = await self._client._http.get(
+            _avatar_path(avatar_id),
+            params=_avatar_card_query(
+                wait_seconds, wait_for, include_options, asset_kind, limit, offset
+            ),
+        )
+        _raise_for_status(response)
+        return _parse_json(response)
+
+    async def update(self, avatar_id: str, body: Dict[str, Any]) -> AvatarChanged:
+        response = await self._client._http.patch(_avatar_path(avatar_id), json=body)
+        _raise_for_status(response)
+        return _parse_json(response)
+
+    async def delete(
+        self, avatar_id: str, *, confirm_name: str, delete_photos: Optional[bool] = None
+    ) -> AvatarDeleted:
+        response = await self._client._http.delete(
+            _avatar_path(avatar_id), params=_avatar_delete_query(confirm_name, delete_photos)
+        )
+        _raise_for_status(response)
+        return _parse_json(response)
+
+    async def generate(
+        self,
+        avatar_id: str,
+        body: Dict[str, Any],
+        *,
+        idempotency_key: Optional[str] = None,
+        max_credits: Optional[int] = None,
+    ) -> AvatarGenerateResponse:
+        return await self._post(
+            f"{_avatar_path(avatar_id)}/generate",
+            _with_max_credits(body, max_credits),
+            idempotency_key or _new_idempotency_key(),
+        )
+
+    async def estimate_generate(
+        self, avatar_id: str, body: Dict[str, Any]
+    ) -> AvatarGenerateEstimate:
+        return await self._post(f"{_avatar_path(avatar_id)}/generate/estimate", body)
+
+    async def add_wardrobe_item(self, body: Dict[str, Any]) -> AvatarWardrobeItemAdded:
+        return await self._post("/v1/avatars/wardrobe", body)
+
+    async def remove_wardrobe_item(self, wardrobe_item_id: str) -> AvatarWardrobeItemRemoved:
+        response = await self._client._http.delete(
+            f"/v1/avatars/wardrobe/{quote(wardrobe_item_id, safe='')}"
+        )
+        _raise_for_status(response)
+        return _parse_json(response)
+
+
 class AsyncClipia:
     """Asynchronous client for the Clipia public API.
 
@@ -130,6 +247,7 @@ class AsyncClipia:
         )
         self.models = _AsyncModels(self)
         self.account = _AsyncAccount(self)
+        self.avatars = _AsyncAvatars(self)
 
     def __repr__(self) -> str:
         # Deliberately omit the API key so it never leaks via repr/logging.
@@ -161,10 +279,13 @@ class AsyncClipia:
         *,
         webhook_url: Optional[str] = None,
         idempotency_key: Optional[str] = None,
+        max_credits: Optional[int] = None,
     ) -> SubmitResponse:
         """Queue a generation; transient failures are retried with the same
         ``Idempotency-Key`` (see :meth:`clipia.Clipia.submit`)."""
-        body, headers = _submit_payload(input, webhook_url, idempotency_key)
+        body, headers = _submit_payload(
+            input, webhook_url, idempotency_key, max_credits
+        )
         path = f"/v1/models/{quote(model, safe='')}"
         retries = _SubmitRetries(self.max_retries, self.retry_delay)
         while True:
@@ -193,6 +314,22 @@ class AsyncClipia:
         _raise_for_status(response)
         return ResultResponse.from_dict(_parse_json(response))
 
+    async def list_requests(
+        self,
+        *,
+        type: Optional[str] = None,  # noqa: A002 - mirrors the API query parameter
+        status: Optional[str] = None,
+        limit: Optional[int] = None,
+        cursor: Optional[str] = None,
+    ) -> RequestList:
+        """Own generations of the key's account, newest first (``GET /v1/requests``,
+        scope ``read``). See :meth:`Clipia.list_requests`."""
+        response = await self._http.get(
+            "/v1/requests", params=_list_requests_params(type, status, limit, cursor)
+        )
+        _raise_for_status(response)
+        return RequestList.from_dict(_parse_json(response))
+
     async def subscribe(
         self,
         model: str,
@@ -200,6 +337,7 @@ class AsyncClipia:
         *,
         webhook_url: Optional[str] = None,
         idempotency_key: Optional[str] = None,
+        max_credits: Optional[int] = None,
         on_queue_update: Optional[AsyncOnQueueUpdate] = None,
         poll_interval: float = DEFAULT_POLL_INTERVAL,
         timeout: float = DEFAULT_SUBSCRIBE_TIMEOUT,
@@ -212,6 +350,7 @@ class AsyncClipia:
             input,
             webhook_url=webhook_url,
             idempotency_key=idempotency_key,
+            max_credits=max_credits,
         )
         retries = _PollRetries(job.request_id, timeout, poll_interval)
         while True:

@@ -2,6 +2,29 @@
 
 ## 1.6.0 — Unreleased
 
+- `list_requests(type=None, status=None, limit=None, cursor=None)` on `Clipia`
+  and `AsyncClipia` — own generations of the key's account, newest first
+  (`GET /v1/requests`, scope `read`). Returns `RequestList` (`items`,
+  `has_more`, `next_cursor`) of `RequestListItem`: the result fields of
+  `result()` plus `media_kind`, a prompt excerpt and `preview_url`. Follow
+  `next_cursor` until it is `None`.
+- `client.avatars` (and the async mirror) — avatars of the Avatars section
+  (`/v1/avatars`, the same logic as the MCP avatar tools): `list`, `create`
+  (1–4 photos with consent or a description), `estimate`, `get` (card,
+  server-side wait, section catalog), `update` (one change: name, voice or
+  portrait), `delete` (with the exact name), `generate` (photoshoot, photo,
+  look, video, talking, motion, portrait, character sheet; read each
+  `request_id` with `result()`), `estimate_generate`, `add_wardrobe_item`,
+  `remove_wardrobe_item`. Paid calls send one `Idempotency-Key` per call (pass
+  `idempotency_key` to retry safely) and keep it on the raised exception.
+- `submit()` / `subscribe()` (sync and async) accept `max_credits`, the
+  spending limit of the call in credits. When the estimated cost — the price
+  `models.estimate()` returns — is above it, the API answers
+  `402 cost_exceeds_limit`: nothing is started or charged, and
+  `ClipiaApiError.body["error"]` carries `cost` and `max_credits`. The key
+  budget and balance checks still apply. `avatars.create()` and
+  `avatars.generate()` (sync and async) take the same `max_credits`, checked
+  against the section quote of `avatars.estimate()` / `estimate_generate()`.
 - `submit()` waits out `409 request_in_progress` (an earlier attempt of the call,
   one that timed out for example, is still being processed): up to 60 s with the
   same `Idempotency-Key`, outside the `max_retries` budget. `max_retries=0`

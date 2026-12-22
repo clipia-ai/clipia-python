@@ -198,6 +198,80 @@ class EstimateResponse:
         )
 
 
+@dataclass
+class RequestListItem:
+    """One entry of ``GET /v1/requests``.
+
+    The result fields of :class:`ResultResponse` at the time of the call plus
+    ``media_kind`` (``image``, ``video``, ``audio``, ``compose`` or
+    ``presentation``), ``prompt`` (up to 200 characters, whitespace collapsed)
+    and ``preview_url`` (first image or video thumbnail; ``None`` until there is
+    a result and for audio). ``stage`` is set only while ``IN_QUEUE`` /
+    ``IN_PROGRESS``, ``error`` only for ``FAILED``.
+    """
+
+    request_id: str
+    status: str
+    media_kind: Optional[str] = None
+    model: Optional[str] = None
+    prompt: str = ""
+    preview_url: Optional[str] = None
+    output: Dict[str, Any] = field(default_factory=dict)
+    cost: Optional[int] = None
+    created_at: Optional[str] = None
+    completed_at: Optional[str] = None
+    stage: Optional[str] = None
+    error: Optional[Dict[str, Any]] = None
+    data: Dict[str, Any] = field(default_factory=dict)
+    warnings: List[InputWarning] = field(default_factory=list)
+
+    @property
+    def is_terminal(self) -> bool:
+        return self.status in TERMINAL_STATUSES
+
+    @classmethod
+    def from_dict(cls, data: Dict[str, Any]) -> "RequestListItem":
+        return cls(
+            request_id=data["request_id"],
+            status=data["status"],
+            media_kind=data.get("media_kind"),
+            model=data.get("model"),
+            prompt=data.get("prompt") or "",
+            preview_url=data.get("preview_url"),
+            output=data.get("output") or {},
+            cost=data.get("cost"),
+            created_at=data.get("created_at"),
+            completed_at=data.get("completed_at"),
+            stage=data.get("stage"),
+            error=data.get("error"),
+            data=data,
+            warnings=_parse_warnings(data),
+        )
+
+
+@dataclass
+class RequestList:
+    """Response of ``GET /v1/requests``: own generations, newest first.
+
+    Pass ``next_cursor`` as ``cursor`` for the next page; it is ``None`` on the
+    last page.
+    """
+
+    items: List[RequestListItem]
+    has_more: bool
+    next_cursor: Optional[str] = None
+    data: Dict[str, Any] = field(default_factory=dict)
+
+    @classmethod
+    def from_dict(cls, data: Dict[str, Any]) -> "RequestList":
+        return cls(
+            items=[RequestListItem.from_dict(item) for item in data.get("data") or []],
+            has_more=bool(data.get("has_more")),
+            next_cursor=data.get("next_cursor"),
+            data=data,
+        )
+
+
 # --- Open-ended catalog / account payloads ----------------------------------
 # Modelled as TypedDict because their inner shape is model-dependent and we
 # pass the JSON through verbatim.
@@ -302,6 +376,110 @@ class Account(TypedDict, total=False):
     usage_30d: AccountUsage
 
 
+# -- Avatars (#6655) ----------------------------------------------------------
+# Plain JSON of ``/v1/avatars`` — the same fields as the MCP avatar tools.
+
+
+class Avatar(TypedDict, total=False):
+    avatar_id: str
+    name: str
+    status: str  # ready | creating | failed
+    has_character_sheet: bool
+    preview_url: Optional[str]
+    source: str  # photo | description
+    avatar_url: str
+    updated_at: str
+
+
+class AvatarList(TypedDict, total=False):
+    avatars: List[Avatar]
+
+
+class AvatarCreated(Avatar, total=False):
+    model: str
+    cost_credits: float
+    follow_up_cost_credits: float
+    replayed: bool
+
+
+class AvatarEstimate(TypedDict, total=False):
+    credits: float
+    cost_credits: float
+    follow_up_cost_credits: float
+    model: str
+
+
+class AvatarCard(TypedDict, total=False):
+    avatar_id: str
+    name: str
+    status: str
+    source: str
+    description: Optional[str]
+    voice: Optional[Dict[str, Any]]
+    avatar_url: str
+    created_at: str
+    updated_at: str
+    portrait: Optional[Dict[str, Any]]
+    character_sheet: Optional[Dict[str, Any]]
+    full_body: Optional[Dict[str, Any]]
+    assets: List[Dict[str, Any]]
+    assets_total: int
+    offset: int
+    truncated: bool
+    next_offset: int
+    running_operations: int
+    operations: List[Dict[str, Any]]
+    options: Dict[str, Any]
+
+
+class AvatarChanged(TypedDict, total=False):
+    action: str  # rename | set_voice | select_portrait
+    avatar: Dict[str, Any]
+
+
+class AvatarDeleted(TypedDict, total=False):
+    action: str
+    deleted: bool
+    avatar_id: str
+    name: str
+    photos_deleted: bool
+
+
+class AvatarWardrobeItemAdded(TypedDict, total=False):
+    action: str
+    wardrobe_item: Dict[str, Any]
+
+
+class AvatarWardrobeItemRemoved(TypedDict, total=False):
+    action: str
+    deleted: bool
+    wardrobe_item_id: str
+
+
+class AvatarGenerateResponse(TypedDict, total=False):
+    status: str  # started | partially_started
+    avatar_id: str
+    kind: str
+    model: str
+    request_id: Optional[str]
+    request_ids: List[str]
+    asset_ids: List[str]
+    items: List[Dict[str, Any]]
+    cost_credits: float
+    gift_credits: float
+    replayed: bool
+    not_started: List[Dict[str, Any]]
+    avatar_url: str
+
+
+class AvatarGenerateEstimate(TypedDict, total=False):
+    kind: str
+    model: str
+    credits: Optional[float]  # None: the cost depends on your audio or clip
+    gift_credits: float
+    photos: int
+
+
 __all__ = [
     "IN_QUEUE",
     "IN_PROGRESS",
@@ -314,6 +492,8 @@ __all__ = [
     "ResultResponse",
     "EstimateResponse",
     "InputWarning",
+    "RequestList",
+    "RequestListItem",
     "Model",
     "ModelList",
     "ModelPricing",
@@ -323,4 +503,15 @@ __all__ = [
     "Account",
     "AccountBalance",
     "AccountUsage",
+    "Avatar",
+    "AvatarList",
+    "AvatarCreated",
+    "AvatarEstimate",
+    "AvatarCard",
+    "AvatarChanged",
+    "AvatarDeleted",
+    "AvatarWardrobeItemAdded",
+    "AvatarWardrobeItemRemoved",
+    "AvatarGenerateResponse",
+    "AvatarGenerateEstimate",
 ]

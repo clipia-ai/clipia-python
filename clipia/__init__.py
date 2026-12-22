@@ -35,6 +35,8 @@ from ._types import (
     TERMINAL_STATUSES,
     EstimateResponse,
     InputWarning,
+    RequestList,
+    RequestListItem,
     ResultResponse,
     StatusResponse,
     SubmitResponse,
@@ -52,6 +54,8 @@ __all__ = [
     "ResultResponse",
     "EstimateResponse",
     "InputWarning",
+    "RequestList",
+    "RequestListItem",
     # Lifecycle status constants (parity with the TS SDK's `export *`). All five
     # are valid `status` values; the three in TERMINAL_STATUSES stop polling.
     "IN_QUEUE",
