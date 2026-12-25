@@ -362,7 +362,18 @@ class ModelList(_ModelListRequired, total=False):
 
 
 class AccountBalance(TypedDict, total=False):
+    # Credits available to this key. A live key with an active subscription:
+    # account credits and the API balance together; without a subscription:
+    # only the API balance.
     credits: int
+    # Live key only. The API balance is topped up in the Developer Console and
+    # needs no subscription.
+    api_credits: int
+    # Live key only. Without an active subscription the key does not spend them.
+    account_credits: int
+    # Live key only: ``account_then_api`` (account credits first, then the API
+    # balance) or ``api`` (only the API balance).
+    spend_order: str
 
 
 class AccountUsage(TypedDict, total=False):

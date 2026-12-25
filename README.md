@@ -102,7 +102,7 @@ print(tts["text_limits"], tts["pricing"])
 est = client.models.estimate("seedance-2-fast-t2v", {"prompt": "neon city", "duration": 8})
 print(est.credits)
 
-client.account.get()             # { "balance": { "credits": ... }, "usage_30d": { ... } }
+client.account.get()             # { "balance": { "credits": ..., "api_credits": ... }, "usage_30d": { ... } }
 ```
 
 ### Ignored parameters (`warnings`)
@@ -295,8 +295,8 @@ except ClipiaApiError as e:
 | ------ | --------------------------------------------------------------- | ------------------------------------------------------------------ |
 | 400    | `invalid_request`                                               | Fix the request; the reason (e.g. `webhook_url_invalid`) is in `e.message` |
 | 401    | `invalid_api_key`                                               | Missing or revoked key                                             |
-| 402    | `insufficient_credits`                                          | Top up credits                                                     |
-| 402    | `subscription_required`                                         | An active subscription is required — topping up does not help |
+| 402    | `insufficient_credits`                                          | Top up the API balance; the address is in `e.body["error"]["topup_url"]` |
+| 402    | `subscription_required`                                         | The subscription ended while the request was being processed; without one a key spends the API balance |
 | 402    | `insufficient_quota`                                            | The request doesn't fit the key's budget |
 | 402    | `cost_exceeds_limit`                                            | The cost is above `max_credits`; nothing started or charged, the cost is in `e.body["error"]["cost"]` |
 | 403    | `insufficient_scope`                                            | The key lacks the required scope                                   |

@@ -44,6 +44,10 @@
   exponential value, so clients that failed together no longer retry together.
   `Retry-After` still wins when the server sends it. The per-request HTTP
   `timeout` (default 60 s) is unchanged.
+- Types: `AccountBalance` gained `api_credits`, `account_credits` and
+  `spend_order` of a live key; on `402 insufficient_credits`
+  `ClipiaApiError.body["error"]` carries `topup_url` — where to top up the API
+  balance. A live key works without a subscription on the API balance.
 - Types: `queue_position` on `SubmitResponse` / `StatusResponse` documented as
   deprecated — the API always returns `0`; rely on `status` / `progress`.
 - Package metadata: the `Documentation` link points to the developer docs
